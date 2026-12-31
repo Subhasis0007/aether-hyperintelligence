@@ -1,0 +1,186 @@
+"""Read-only GitHub PR health reporting, without managing credentials."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import urlencode
+
+
+LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
+REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
+SHA = re.compile(r"^[a-f0-9]{40}$", re.IGNORECASE)
+
+
+def gh_pages(endpoint: str, **params) -> list:
+    """Use gh's existing authentication; explicitly issue GET requests only."""
+    if not shutil.which("gh"):
+        raise RuntimeError("GitHub CLI (gh) is not installed")
+    query = urlencode({"per_page": 100, **params})
+    result = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", "--method", "GET",
+         "--paginate", "--slurp", f"{endpoint}?{query}"],
+        capture_output=True, text=True, check=False, timeout=120,
+    )
+    if result.returncode:
+        # Avoid emitting raw CLI errors that might contain sensitive details.
+        raise RuntimeError(f"GitHub GET failed for {endpoint}; check gh auth, access or rate limits")
+    return json.loads(result.stdout)
+
+
+def flatten(pages: list, key: str | None = None) -> list:
+    return [item for page in pages for item in (page[key] if key else page)]
+
+
+def valid_repo(repo: str) -> bool:
+    return bool(REPO.fullmatch(repo)) and repo.split("/")[-1] not in {".", ".."}
+
+
+def fetch(author: str) -> dict:
+    pages = gh_pages("search/issues", q=f"is:pr is:public author:{author} -user:{author}")
+    hits = flatten(pages, "items")
+    count = pages[0]["total_count"] if pages else 0
+    if count > 1000 or any(p.get("incomplete_results") for p in pages) or len(hits) != count:
+        raise RuntimeError("GitHub search incomplete (search is capped at 1000); narrow the scope or use a complete fixture")
+    records = []
+    for hit in hits:
+        prefix = "https://api.github.com/repos/"
+        repo = hit["repository_url"].removeprefix(prefix)
+        if not hit["repository_url"].startswith(prefix) or not valid_repo(repo):
+            raise ValueError("Invalid repository in search result")
+        number = hit["number"]
+        if type(number) is not int or number < 1:
+            raise ValueError("Invalid PR number")
+        path = f"repos/{repo}/pulls/{number}"
+        detail = gh_pages(path)
+        if len(detail) != 1 or not isinstance(detail[0], dict):
+            raise ValueError("Expected one PR detail object")
+        pr = detail[0]
+        record = {"pr": pr, "check_runs": [], "statuses": [], "reviews": []}
+        if pr["state"] == "open":
+            head = pr["head"]["sha"]
+            if not SHA.fullmatch(head):
+                raise ValueError("Invalid PR head SHA")
+            commit = f"repos/{repo}/commits/{head}"
+            record["check_runs"] = flatten(gh_pages(f"{commit}/check-runs", filter="latest"), "check_runs")
+            record["statuses"] = flatten(gh_pages(f"{commit}/statuses"))
+            record["reviews"] = flatten(gh_pages(f"{path}/reviews"))
+            # A push during inspection makes the snapshot stale instead of green.
+            latest = gh_pages(path)[0]
+            if latest["head"]["sha"] != head or latest["state"] != "open":
+                raise RuntimeError(f"{repo}#{number} changed during inspection; rerun for a coherent snapshot")
+        records.append(record)
+    return {"author": author, "complete": True, "records": records}
+
+
+def health(record: dict) -> dict:
+    pr = record["pr"]
+    head = pr["head"]["sha"]
+    checks = [c for c in record["check_runs"] if c["head_sha"] == head]
+    # GitHub commit status responses are newest-first; retain one per context.
+    statuses = {}
+    for status in record["statuses"]:
+        statuses.setdefault(status["context"], status["state"])
+    checks = [(c["name"], c.get("conclusion") if c["status"] == "completed" else "pending")
+              for c in checks]
+    checks += list(statuses.items())
+    changes = []
+    authorization = []
+    pending = []
+    unknown = []
+    for name, result in checks:
+        if result in {"failure", "error", "timed_out", "startup_failure", "stale"}:
+            changes.append(name)
+        elif result == "action_required":
+            authorization.append(name)
+        elif result in {"pending", "queued", "in_progress"}:
+            pending.append(name)
+        elif result not in {"success", "neutral", "skipped"}:
+            unknown.append(name)
+    reviews = {}
+    # Only submitted decisive review states replace a reviewer's decision.
+    for review in sorted(record["reviews"], key=lambda x: (x.get("submitted_at") or "", x["id"])):
+        if review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            reviews[review["user"]["login"]] = review
+    current_reviews = {"approved": [], "changes_requested": [], "older_head": []}
+    for reviewer, review in reviews.items():
+        if review["state"] == "DISMISSED":
+            continue
+        if review.get("commit_id") != head:
+            current_reviews["older_head"].append(reviewer)
+        elif review["state"] == "APPROVED":
+            current_reviews["approved"].append(reviewer)
+        else:
+            current_reviews["changes_requested"].append(reviewer)
+    return {
+        "head": head, "check_count": len(checks),
+        "failures_needing_investigation": changes,
+        "authorization_or_attention_required": authorization,
+        "pending_checks": pending, "unknown_checks": unknown,
+        "reviews": current_reviews,
+        "requested_reviewers": [x["login"] for x in pr.get("requested_reviewers", [])],
+        "requested_teams": [x["slug"] for x in pr.get("requested_teams", [])],
+        "mergeable": pr.get("mergeable"), "draft": pr.get("draft", False),
+    }
+
+
+def summarize(snapshot: dict, excluded: list[str]) -> dict:
+    author = snapshot["author"]
+    excluded_owners = {author.casefold(), *(x.casefold() for x in excluded)}
+    rows = []
+    counts = {"merged": 0, "closed_unmerged": 0, "open": 0}
+    seen = set()
+    excluded_count = 0
+    for record in snapshot["records"]:
+        pr = record["pr"]
+        repo = pr["base"]["repo"]
+        identity = (repo["full_name"].casefold(), pr["number"])
+        if identity in seen:
+            raise ValueError("Duplicate PR record")
+        seen.add(identity)
+        if pr["user"]["login"].casefold() != author.casefold():
+            raise ValueError("Snapshot contains a PR by a different author")
+        if repo["owner"]["login"].casefold() in excluded_owners or repo["fork"] or repo["private"]:
+            excluded_count += 1
+            continue
+        if pr["state"] == "open" and not pr.get("merged_at"):
+            state = "open"
+        elif pr["state"] == "closed":
+            state = "merged" if pr.get("merged_at") else "closed_unmerged"
+        else:
+            raise ValueError("Inconsistent PR state")
+        counts[state] += 1
+        row = {"url": pr["html_url"], "title": pr["title"], "state": state}
+        if state == "open":
+            row["health"] = health(record)
+        rows.append(row)
+    return {"author": author, "complete": snapshot["complete"] is True,
+            "scope": "public external non-fork base repositories; not proof of independent ownership",
+            "excluded_count": excluded_count, "counts": counts, "pull_requests": rows}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--author", help="Read GitHub public PR metadata using authenticated gh CLI")
+    source.add_argument("--fixture", type=Path, help="Local snapshot JSON (no network)")
+    parser.add_argument("--exclude-owner", action="append", default=[], help="Exclude another owner (e.g. your organization)")
+    args = parser.parse_args(argv)
+    try:
+        if args.author and not LOGIN.fullmatch(args.author):
+            raise ValueError("Invalid GitHub login")
+        snapshot = fetch(args.author) if args.author else json.loads(args.fixture.read_text())
+        report = summarize(snapshot, args.exclude_owner)
+        print(json.dumps(report, indent=2))
+        return 0 if report["complete"] else 2
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"Could not produce a complete report: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,247 @@
+{
+  "author": "contributor",
+  "complete": true,
+  "records": [
+    {
+      "pr": {
+        "number": 1,
+        "state": "closed",
+        "merged_at": "2026-01-01T00:00:00Z",
+        "head": {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "base": {
+          "repo": {
+            "full_name": "upstream/example",
+            "owner": {
+              "login": "upstream"
+            },
+            "fork": false,
+            "private": false
+          }
+        },
+        "user": {
+          "login": "contributor"
+        },
+        "html_url": "https://github.com/upstream/example/pull/1",
+        "title": "Synthetic example 1",
+        "mergeable": true,
+        "draft": false,
+        "requested_reviewers": [
+          {
+            "login": "carol"
+          }
+        ]
+      },
+      "check_runs": [],
+      "statuses": [],
+      "reviews": []
+    },
+    {
+      "pr": {
+        "number": 2,
+        "state": "closed",
+        "merged_at": null,
+        "head": {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "base": {
+          "repo": {
+            "full_name": "upstream/example",
+            "owner": {
+              "login": "upstream"
+            },
+            "fork": false,
+            "private": false
+          }
+        },
+        "user": {
+          "login": "contributor"
+        },
+        "html_url": "https://github.com/upstream/example/pull/2",
+        "title": "Synthetic example 2",
+        "mergeable": true,
+        "draft": false,
+        "requested_reviewers": [
+          {
+            "login": "carol"
+          }
+        ]
+      },
+      "check_runs": [],
+      "statuses": [],
+      "reviews": []
+    },
+    {
+      "pr": {
+        "number": 3,
+        "state": "open",
+        "merged_at": null,
+        "head": {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "base": {
+          "repo": {
+            "full_name": "upstream/example",
+            "owner": {
+              "login": "upstream"
+            },
+            "fork": false,
+            "private": false
+          }
+        },
+        "user": {
+          "login": "contributor"
+        },
+        "html_url": "https://github.com/upstream/example/pull/3",
+        "title": "Synthetic example 3",
+        "mergeable": true,
+        "draft": false,
+        "requested_reviewers": [
+          {
+            "login": "carol"
+          }
+        ]
+      },
+      "check_runs": [
+        {
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "unit",
+          "status": "completed",
+          "conclusion": "failure"
+        },
+        {
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "approval",
+          "status": "completed",
+          "conclusion": "action_required"
+        },
+        {
+          "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "name": "integration",
+          "status": "queued",
+          "conclusion": null
+        },
+        {
+          "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "name": "stale unrelated",
+          "status": "completed",
+          "conclusion": "failure"
+        }
+      ],
+      "statuses": [
+        {
+          "context": "lint",
+          "state": "success"
+        },
+        {
+          "context": "lint",
+          "state": "failure"
+        },
+        {
+          "context": "build",
+          "state": "success"
+        }
+      ],
+      "reviews": [
+        {
+          "id": 1,
+          "user": {
+            "login": "alice"
+          },
+          "state": "CHANGES_REQUESTED",
+          "commit_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "submitted_at": "2026-01-01T00:00:00Z"
+        },
+        {
+          "id": 2,
+          "user": {
+            "login": "alice"
+          },
+          "state": "APPROVED",
+          "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "submitted_at": "2026-01-02T00:00:00Z"
+        },
+        {
+          "id": 3,
+          "user": {
+            "login": "bob"
+          },
+          "state": "APPROVED",
+          "commit_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "submitted_at": "2026-01-02T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "pr": {
+        "number": 4,
+        "state": "closed",
+        "merged_at": "2026-01-01T00:00:00Z",
+        "head": {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "base": {
+          "repo": {
+            "full_name": "contributor/example",
+            "owner": {
+              "login": "contributor"
+            },
+            "fork": false,
+            "private": false
+          }
+        },
+        "user": {
+          "login": "contributor"
+        },
+        "html_url": "https://github.com/contributor/example/pull/4",
+        "title": "Synthetic example 4",
+        "mergeable": true,
+        "draft": false,
+        "requested_reviewers": [
+          {
+            "login": "carol"
+          }
+        ]
+      },
+      "check_runs": [],
+      "statuses": [],
+      "reviews": []
+    },
+    {
+      "pr": {
+        "number": 5,
+        "state": "open",
+        "merged_at": null,
+        "head": {
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "base": {
+          "repo": {
+            "full_name": "upstream/example",
+            "owner": {
+              "login": "upstream"
+            },
+            "fork": true,
+            "private": false
+          }
+        },
+        "user": {
+          "login": "contributor"
+        },
+        "html_url": "https://github.com/upstream/example/pull/5",
+        "title": "Synthetic example 5",
+        "mergeable": true,
+        "draft": false,
+        "requested_reviewers": [
+          {
+            "login": "carol"
+          }
+        ]
+      },
+      "check_runs": [],
+      "statuses": [],
+      "reviews": []
+    }
+  ]
+}
