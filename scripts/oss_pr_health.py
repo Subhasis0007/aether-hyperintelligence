@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -16,6 +17,25 @@ REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[a-f0-9]{40}$", re.IGNORECASE)
 
 
+def decode_pages(stream: str) -> list:
+    """Decode consecutive JSON objects/arrays emitted by gh api --paginate."""
+    decoder = json.JSONDecoder()
+    pages = []
+    index = 0
+    while index < len(stream):
+        while index < len(stream) and stream[index].isspace():
+            index += 1
+        if index == len(stream):
+            break
+        page, index = decoder.raw_decode(stream, index)
+        if not isinstance(page, (dict, list)):
+            raise ValueError("Expected JSON object or array page")
+        pages.append(page)
+    if not pages:
+        raise ValueError("GitHub returned no JSON pages")
+    return pages
+
+
 def gh_pages(endpoint: str, **params) -> list:
     """Use gh's existing authentication; explicitly issue GET requests only."""
     if not shutil.which("gh"):
@@ -23,13 +43,13 @@ def gh_pages(endpoint: str, **params) -> list:
     query = urlencode({"per_page": 100, **params})
     result = subprocess.run(
         ["gh", "api", "--hostname", "github.com", "--method", "GET",
-         "--paginate", "--slurp", f"{endpoint}?{query}"],
+         "--paginate", f"{endpoint}?{query}"],
         capture_output=True, text=True, check=False, timeout=120,
     )
     if result.returncode:
         # Avoid emitting raw CLI errors that might contain sensitive details.
         raise RuntimeError(f"GitHub GET failed for {endpoint}; check gh auth, access or rate limits")
-    return json.loads(result.stdout)
+    return decode_pages(result.stdout)
 
 
 def flatten(pages: list, key: str | None = None) -> list:
@@ -40,12 +60,35 @@ def valid_repo(repo: str) -> bool:
     return bool(REPO.fullmatch(repo)) and repo.split("/")[-1] not in {".", ".."}
 
 
-def fetch(author: str) -> dict:
-    pages = gh_pages("search/issues", q=f"is:pr is:public author:{author} -user:{author}")
+def iso_date(value: str) -> str:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Date must use YYYY-MM-DD")
+    return date.fromisoformat(value).isoformat()
+
+
+def created_query(start: str | None, end: str | None) -> str:
+    if start:
+        start = iso_date(start)
+    if end:
+        end = iso_date(end)
+    if start and end:
+        if start > end:
+            raise ValueError("Created date start must be on or before end")
+        return f" created:{start}..{end}"
+    if start:
+        return f" created:>={start}"
+    if end:
+        return f" created:<={end}"
+    return ""
+
+
+def fetch(author: str, created_from: str | None = None, created_to: str | None = None) -> dict:
+    window = created_query(created_from, created_to)
+    pages = gh_pages("search/issues", q=f"is:pr is:public author:{author} -user:{author}{window}")
     hits = flatten(pages, "items")
     count = pages[0]["total_count"] if pages else 0
     if count > 1000 or any(p.get("incomplete_results") for p in pages) or len(hits) != count:
-        raise RuntimeError("GitHub search incomplete (search is capped at 1000); narrow the scope or use a complete fixture")
+        raise RuntimeError("GitHub search incomplete (search is capped at 1000); use --created-from/--created-to or a complete fixture")
     records = []
     for hit in hits:
         prefix = "https://api.github.com/repos/"
@@ -74,7 +117,8 @@ def fetch(author: str) -> dict:
             if latest["head"]["sha"] != head or latest["state"] != "open":
                 raise RuntimeError(f"{repo}#{number} changed during inspection; rerun for a coherent snapshot")
         records.append(record)
-    return {"author": author, "complete": True, "records": records}
+    return {"author": author, "complete": True, "records": records,
+            "created_from": created_from, "created_to": created_to}
 
 
 def health(record: dict) -> dict:
@@ -160,6 +204,7 @@ def summarize(snapshot: dict, excluded: list[str]) -> dict:
         rows.append(row)
     return {"author": author, "complete": snapshot["complete"] is True,
             "scope": "public external non-fork base repositories; not proof of independent ownership",
+            "created_from": snapshot.get("created_from"), "created_to": snapshot.get("created_to"),
             "excluded_count": excluded_count, "counts": counts, "pull_requests": rows}
 
 
@@ -168,12 +213,17 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--author", help="Read GitHub public PR metadata using authenticated gh CLI")
     source.add_argument("--fixture", type=Path, help="Local snapshot JSON (no network)")
+    parser.add_argument("--created-from", help="Inclusive PR creation start date (YYYY-MM-DD, UTC)")
+    parser.add_argument("--created-to", help="Inclusive PR creation end date (YYYY-MM-DD, UTC)")
     parser.add_argument("--exclude-owner", action="append", default=[], help="Exclude another owner (e.g. your organization)")
     args = parser.parse_args(argv)
     try:
         if args.author and not LOGIN.fullmatch(args.author):
             raise ValueError("Invalid GitHub login")
-        snapshot = fetch(args.author) if args.author else json.loads(args.fixture.read_text())
+        if args.fixture and (args.created_from or args.created_to):
+            raise ValueError("Date bounds apply only to --author")
+        snapshot = (fetch(args.author, args.created_from, args.created_to) if args.author
+                    else json.loads(args.fixture.read_text()))
         report = summarize(snapshot, args.exclude_owner)
         print(json.dumps(report, indent=2))
         return 0 if report["complete"] else 2

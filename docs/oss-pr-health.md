@@ -21,6 +21,7 @@ With GitHub CLI (`gh`) already installed and authenticated locally:
 ```sh
 python scripts/oss_pr_health.py --author YOUR_LOGIN
 python scripts/oss_pr_health.py --author YOUR_LOGIN --exclude-owner YOUR_ORG
+python scripts/oss_pr_health.py --author YOUR_LOGIN --created-from 2026-01-01 --created-to 2026-06-30
 ```
 
 The command uses the existing GitHub CLI authentication, not a separate token,
@@ -54,8 +55,13 @@ reading causes the report to stop and request a rerun.
   required checks, review policies, merge queues and maintainer decisions are
   not fully represented by this report. It does not predict merge timing.
 
-The CLI follows pagination through `gh api --paginate --slurp`. GitHub's search
+The CLI follows pagination through `gh api --paginate`, decoding consecutive JSON
+pages without requiring the newer `--slurp` option. GitHub's search
 endpoint is capped at 1,000 results and sometimes returns incomplete results.
+Use inclusive UTC creation-date bounds (`--created-from`, `--created-to`, both
+optional, YYYY-MM-DD) to define a smaller window. The output records the bounds.
+Reports for different non-overlapping windows can be combined independently;
+the bounds are not the date a PR was merged.
 The command fails without a partial live report if it sees incomplete search,
 cap overflow, a GET failure (including rate limits/permissions), or a changed
 PR head. Check limits with `gh api rate_limit` when necessary; wait for the

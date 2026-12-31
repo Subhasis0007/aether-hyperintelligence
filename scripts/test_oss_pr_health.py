@@ -72,6 +72,53 @@ class PRHealthTests(unittest.TestCase):
         self.assertIn("GET", proc.run.call_args.args[0])
         self.assertNotIn("POST", proc.run.call_args.args[0])
 
+    def test_decode_consecutive_json_pages(self):
+        self.assertEqual(reporter.decode_pages(' {"items":[1]}\n{"items":[2]} '),
+                         [{"items": [1]}, {"items": [2]}])
+        self.assertEqual(reporter.decode_pages('[1,2]\n\t[3] []'), [[1, 2], [3], []])
+        self.assertEqual(reporter.decode_pages('{"x":"\\n"}{"x":2}'),
+                         [{"x": "\n"}, {"x": 2}])
+        for invalid in ("", "   ", "[1]junk", "[1", "null", "12", '{"x":1}{}x'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                reporter.decode_pages(invalid)
+
+    @patch.object(reporter, "shutil")
+    @patch.object(reporter, "subprocess")
+    def test_gh_paginate_without_slurp(self, proc, shutil):
+        shutil.which.return_value = "/usr/bin/gh"
+        proc.run.return_value.returncode = 0
+        proc.run.return_value.stdout = '[{"id":1}]\n[{"id":2}]'
+        self.assertEqual(reporter.gh_pages("repos/org/repo/pulls"), [[{"id": 1}], [{"id": 2}]])
+        command = proc.run.call_args.args[0]
+        self.assertIn("--paginate", command)
+        self.assertNotIn("--slurp", command)
+        self.assertIn("GET", command)
+
+    def test_creation_window_validation(self):
+        self.assertEqual(reporter.created_query("2024-02-29", "2024-02-29"),
+                         " created:2024-02-29..2024-02-29")
+        self.assertEqual(reporter.created_query("2025-01-01", None), " created:>=2025-01-01")
+        self.assertEqual(reporter.created_query(None, "2025-01-31"), " created:<=2025-01-31")
+        self.assertEqual(reporter.created_query(None, None), "")
+        for start, end in [("2025-02-29", None), ("20250101", None),
+                           (None, "2025-1-1"), ("2025-03-01", "2025-02-28")]:
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                reporter.created_query(start, end)
+
+    @patch.object(reporter, "gh_pages")
+    def test_creation_window_in_query_and_output(self, get):
+        get.return_value = [{"total_count": 0, "incomplete_results": False, "items": []}]
+        result = reporter.summarize(reporter.fetch("contributor", "2026-01-01", "2026-03-31"), [])
+        self.assertIn("created:2026-01-01..2026-03-31", get.call_args.kwargs["q"])
+        self.assertEqual(result["created_from"], "2026-01-01")
+        self.assertEqual(result["created_to"], "2026-03-31")
+
+    def test_fixture_rejects_live_date_bounds(self):
+        run = subprocess.run([sys.executable, str(Path(reporter.__file__)), "--fixture", str(FIXTURE),
+                              "--created-from", "2026-01-01"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("Date bounds apply only", run.stderr)
+
     def test_real_cli_fixture(self):
         run = subprocess.run([sys.executable, str(Path(reporter.__file__)),
                               "--fixture", str(FIXTURE)], capture_output=True, text=True)
