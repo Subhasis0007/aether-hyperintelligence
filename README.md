@@ -615,3 +615,7 @@ If you care about:
 - and operational transparency,
 
 then AETHER is built for you.
+
+## OSS contribution health
+
+Use the [read-only OSS PR health reporter](docs/oss-pr-health.md) to inspect public contributions and distinguish current-head CI and reviews from merge status.
