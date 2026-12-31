@@ -1,11 +1,13 @@
 """Offline unit and executable CLI tests for the PR report."""
 import copy
+import io
 import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import oss_pr_health as reporter
 
@@ -118,6 +120,66 @@ class PRHealthTests(unittest.TestCase):
                               "--created-from", "2026-01-01"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 2)
         self.assertIn("Date bounds apply only", run.stderr)
+
+    @staticmethod
+    def response(payload, link="", quota="50"):
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.headers = {"Link": link, "X-RateLimit-Remaining": quota}
+        return response
+
+    def test_public_pagination_get_only_and_no_auth(self):
+        transport = reporter.PublicTransport()
+        transport.opener = Mock()
+        second = 'https://api.github.com/search/issues?q=x&page=2'
+        transport.opener.open.side_effect = [
+            self.response({"items": [1]}, f'<{second}>; rel="next"'),
+            self.response({"items": [2]}),
+        ]
+        self.assertEqual(transport.pages("search/issues", q="x"), [{"items": [1]}, {"items": [2]}])
+        requests = [call.args[0] for call in transport.opener.open.call_args_list]
+        self.assertEqual([r.get_method() for r in requests], ["GET", "GET"])
+        self.assertEqual(requests[1].full_url, second)
+        self.assertTrue(all(not r.has_header("Authorization") and r.has_header("User-agent")
+                            for r in requests))
+
+    def test_public_unsafe_link_budget_and_denial_stop(self):
+        for link in ["https://example.org/search/issues", "http://api.github.com/search/issues",
+                     "https://api.github.com@other.example/search/issues",
+                     "https://api.github.com/search/issues#x"]:
+            transport = reporter.PublicTransport()
+            transport.opener = Mock()
+            transport.opener.open.return_value = self.response([], f'<{link}>; rel="next"')
+            with self.assertRaises(ValueError):
+                transport.pages("search/issues")
+            self.assertEqual(transport.opener.open.call_count, 1)
+
+        transport = reporter.PublicTransport(budget=1)
+        transport.opener = Mock()
+        transport.opener.open.return_value = self.response([], '<https://api.github.com/search/issues?page=2>; rel="next"')
+        with self.assertRaisesRegex(RuntimeError, "budget"):
+            transport.pages("search/issues")
+        self.assertEqual(transport.opener.open.call_count, 1)
+
+        for status in [301, 403, 429]:
+            transport = reporter.PublicTransport()
+            transport.opener = Mock()
+            transport.opener.open.side_effect = HTTPError("https://api.github.com/search/issues", status, "denied", {}, None)
+            with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                transport.pages("search/issues")
+            self.assertEqual(transport.opener.open.call_count, 1)
+
+    def test_public_scope_and_repo_filter(self):
+        for args in [({},), ({"created_from": "2026-01-01"},),
+                     ({"created_from": "2026-01-01", "created_to": "2026-02-01"},),
+                     ({"repo_filter": "org/../bad"},)]:
+            with self.assertRaises(ValueError):
+                reporter.fetch("contributor", public=True, **args[0])
+        with patch.object(reporter, "PublicTransport") as transport:
+            transport.return_value.pages.return_value = [{"total_count": 0, "items": [], "incomplete_results": False}]
+            snapshot = reporter.fetch("contributor", repo_filter="org/repo", public=True)
+            self.assertIn("repo:org/repo", transport.return_value.pages.call_args.kwargs["q"])
+            self.assertEqual(snapshot["transport"], "public-rest")
+            self.assertEqual(snapshot["repository"], "org/repo")
 
     def test_real_cli_fixture(self):
         run = subprocess.run([sys.executable, str(Path(reporter.__file__)),

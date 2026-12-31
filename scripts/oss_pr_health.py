@@ -9,7 +9,9 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
@@ -52,6 +54,64 @@ def gh_pages(endpoint: str, **params) -> list:
     return decode_pages(result.stdout)
 
 
+class NoRedirect(HTTPRedirectHandler):
+    """Do not follow redirects, including redirects outside GitHub."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class PublicTransport:
+    """Bounded, unauthenticated REST GET access to public GitHub metadata."""
+
+    def __init__(self, budget: int = 30):
+        self.remaining = budget
+        self.opener = build_opener(NoRedirect())
+
+    @staticmethod
+    def validate_url(url: str) -> None:
+        parts = urlsplit(url)
+        if (parts.scheme != "https" or parts.netloc != "api.github.com"
+                or parts.fragment or not parts.path.startswith(("/repos/", "/repositories/", "/search/"))):
+            raise ValueError("Unexpected GitHub API pagination URL")
+
+    def pages(self, endpoint: str, **params) -> list:
+        query = urlencode({"per_page": 100, **params})
+        url = f"https://api.github.com/{endpoint}?{query}"
+        pages = []
+        seen = set()
+        while url:
+            self.validate_url(url)
+            if url in seen or self.remaining <= 0:
+                raise RuntimeError("Public API page budget exhausted or pagination repeated; narrow the report")
+            seen.add(url)
+            self.remaining -= 1
+            request = Request(url, headers={
+                "User-Agent": "aether-oss-pr-health/1",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }, method="GET")
+            try:
+                with self.opener.open(request, timeout=20) as response:
+                    page = json.load(response)
+                    link = response.headers.get("Link", "")
+                    quota = response.headers.get("X-RateLimit-Remaining")
+            except HTTPError as exc:
+                raise RuntimeError(f"Public GitHub GET failed (HTTP {exc.code}); stop and check rate/access limits") from exc
+            except URLError as exc:
+                raise RuntimeError("Public GitHub GET failed; check network access") from exc
+            if not isinstance(page, (dict, list)):
+                raise ValueError("Expected GitHub JSON object or array")
+            pages.append(page)
+            if quota == "0":
+                self.remaining = 0
+            next_links = re.findall(r'<([^>]+)>\s*;\s*rel="next"', link)
+            if len(next_links) > 1:
+                raise ValueError("Ambiguous GitHub next-page links")
+            url = next_links[0] if next_links else ""
+        return pages
+
+
 def flatten(pages: list, key: str | None = None) -> list:
     return [item for page in pages for item in (page[key] if key else page)]
 
@@ -82,9 +142,18 @@ def created_query(start: str | None, end: str | None) -> str:
     return ""
 
 
-def fetch(author: str, created_from: str | None = None, created_to: str | None = None) -> dict:
+def fetch(author: str, created_from: str | None = None, created_to: str | None = None,
+          repo_filter: str | None = None, public: bool = False) -> dict:
     window = created_query(created_from, created_to)
-    pages = gh_pages("search/issues", q=f"is:pr is:public author:{author} -user:{author}{window}")
+    if repo_filter and not valid_repo(repo_filter):
+        raise ValueError("Invalid repository filter; use owner/name")
+    if public and not repo_filter:
+        if not (created_from and created_to and
+                (date.fromisoformat(created_to) - date.fromisoformat(created_from)).days <= 30):
+            raise ValueError("Public mode requires --repo or an inclusive creation window of at most 31 days")
+    read_pages = PublicTransport().pages if public else gh_pages
+    repo_query = f" repo:{repo_filter}" if repo_filter else ""
+    pages = read_pages("search/issues", q=f"is:pr is:public author:{author} -user:{author}{window}{repo_query}")
     hits = flatten(pages, "items")
     count = pages[0]["total_count"] if pages else 0
     if count > 1000 or any(p.get("incomplete_results") for p in pages) or len(hits) != count:
@@ -95,11 +164,13 @@ def fetch(author: str, created_from: str | None = None, created_to: str | None =
         repo = hit["repository_url"].removeprefix(prefix)
         if not hit["repository_url"].startswith(prefix) or not valid_repo(repo):
             raise ValueError("Invalid repository in search result")
+        if repo_filter and repo.casefold() != repo_filter.casefold():
+            raise ValueError("Search result outside requested repository")
         number = hit["number"]
         if type(number) is not int or number < 1:
             raise ValueError("Invalid PR number")
         path = f"repos/{repo}/pulls/{number}"
-        detail = gh_pages(path)
+        detail = read_pages(path)
         if len(detail) != 1 or not isinstance(detail[0], dict):
             raise ValueError("Expected one PR detail object")
         pr = detail[0]
@@ -109,16 +180,17 @@ def fetch(author: str, created_from: str | None = None, created_to: str | None =
             if not SHA.fullmatch(head):
                 raise ValueError("Invalid PR head SHA")
             commit = f"repos/{repo}/commits/{head}"
-            record["check_runs"] = flatten(gh_pages(f"{commit}/check-runs", filter="latest"), "check_runs")
-            record["statuses"] = flatten(gh_pages(f"{commit}/statuses"))
-            record["reviews"] = flatten(gh_pages(f"{path}/reviews"))
+            record["check_runs"] = flatten(read_pages(f"{commit}/check-runs", filter="latest"), "check_runs")
+            record["statuses"] = flatten(read_pages(f"{commit}/statuses"))
+            record["reviews"] = flatten(read_pages(f"{path}/reviews"))
             # A push during inspection makes the snapshot stale instead of green.
-            latest = gh_pages(path)[0]
+            latest = read_pages(path)[0]
             if latest["head"]["sha"] != head or latest["state"] != "open":
                 raise RuntimeError(f"{repo}#{number} changed during inspection; rerun for a coherent snapshot")
         records.append(record)
     return {"author": author, "complete": True, "records": records,
-            "created_from": created_from, "created_to": created_to}
+            "created_from": created_from, "created_to": created_to, "repository": repo_filter,
+            "transport": "public-rest" if public else "gh"}
 
 
 def health(record: dict) -> dict:
@@ -205,6 +277,7 @@ def summarize(snapshot: dict, excluded: list[str]) -> dict:
     return {"author": author, "complete": snapshot["complete"] is True,
             "scope": "public external non-fork base repositories; not proof of independent ownership",
             "created_from": snapshot.get("created_from"), "created_to": snapshot.get("created_to"),
+            "repository": snapshot.get("repository"), "transport": snapshot.get("transport", "fixture"),
             "excluded_count": excluded_count, "counts": counts, "pull_requests": rows}
 
 
@@ -213,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--author", help="Read GitHub public PR metadata using authenticated gh CLI")
     source.add_argument("--fixture", type=Path, help="Local snapshot JSON (no network)")
+    parser.add_argument("--public", action="store_true", help="Use bounded unauthenticated public REST GET instead of gh")
+    parser.add_argument("--repo", help="Restrict search to owner/name")
     parser.add_argument("--created-from", help="Inclusive PR creation start date (YYYY-MM-DD, UTC)")
     parser.add_argument("--created-to", help="Inclusive PR creation end date (YYYY-MM-DD, UTC)")
     parser.add_argument("--exclude-owner", action="append", default=[], help="Exclude another owner (e.g. your organization)")
@@ -220,9 +295,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.author and not LOGIN.fullmatch(args.author):
             raise ValueError("Invalid GitHub login")
-        if args.fixture and (args.created_from or args.created_to):
-            raise ValueError("Date bounds apply only to --author")
-        snapshot = (fetch(args.author, args.created_from, args.created_to) if args.author
+        if args.fixture and (args.created_from or args.created_to or args.public or args.repo):
+            raise ValueError("Date bounds apply only to --author; --public and --repo also require --author")
+        snapshot = (fetch(args.author, args.created_from, args.created_to, args.repo, args.public) if args.author
                     else json.loads(args.fixture.read_text()))
         report = summarize(snapshot, args.exclude_owner)
         print(json.dumps(report, indent=2))

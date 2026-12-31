@@ -28,6 +28,25 @@ The command uses the existing GitHub CLI authentication, not a separate token,
 and explicitly issues GET requests. Output is JSON on stdout; redirect it
 locally if desired.
 
+If GitHub CLI authentication is not available, use the explicitly selected
+unauthenticated public REST transport:
+
+```sh
+python scripts/oss_pr_health.py --public --author YOUR_LOGIN --repo OWNER/REPO
+python scripts/oss_pr_health.py --public --author YOUR_LOGIN --created-from 2026-01-01 --created-to 2026-01-31
+```
+
+Public mode requires a repository or a creation window of at most 31 days.
+It makes GET requests only to `https://api.github.com`, validates pagination
+links, disallows redirects, sends no authorization header, and stops on any
+access/rate-limit error. It also stops after 30 requests per invocation or
+when GitHub reports zero remaining API requests. Narrow the window if needed.
+No token is read or stored; GitHub's public quota is typically much smaller
+than authenticated quota, and may be shared with other users. Do not rerun
+repeatedly on quota errors.
+
+An optional `--repo OWNER/REPO` filter also works in authenticated mode.
+
 The search covers public PRs authored by the requested login, excluding
 self-owned repositories. It then inspects PR details and filters out fork and
 private base repositories. Pass additional `--exclude-owner` values for
